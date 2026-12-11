@@ -1,6 +1,6 @@
 # Local LiteLLM Gateway for OpenCode
 
-Last verified: 2026-11-29. Stack: LiteLLM `main-stable` (1.110.2), Postgres 18, OpenCode 1.19.6.
+Last verified: 2026-11-30. Stack: LiteLLM `main-stable` (1.110.2), Postgres 18, OpenCode 1.19.6, GitHub Copilot CLI 1.0.117.
 
 This repository runs a local OpenAI-compatible gateway that gives OpenCode access to xAI Grok models through xAI OAuth, GitHub Copilot models through per-user GitHub OAuth, and OpenCode Go subscription models through `opencode_go/`. A virtual key, not the master key, is stored in OpenCode. Postgres holds virtual keys, Copilot user connections, and spend logs.
 
@@ -9,19 +9,20 @@ This repository runs a local OpenAI-compatible gateway that gives OpenCode acces
 - One endpoint: `http://127.0.0.1:4000/v1/responses`.
 - xAI OAuth for Grok models. No `XAI_API_KEY` needed.
 - GitHub Copilot per-user OAuth. No shared Copilot token.
-- Virtual key allowlist: 28 active models.
+- Virtual key allowlist: 30 active models.
 - No per-key RPM/TPM cap. Budget also uncapped.
 - Retries, cooldown, and explicit fallbacks.
 - Spend tracking in Postgres with no custom callbacks.
 - OpenCode 1.19.6 legacy V1 provider config.
-- OpenCode Go upstream: 13 active models exposed as `go-*`, with automatic chat/responses/messages translation.
+- OpenCode Go upstream: 15 active models exposed as `go-*`, with automatic chat/responses/messages translation.
+- GitHub Copilot CLI 1.0.117 BYOK through two named providers.
 
 ## Architecture
 
 ```text
 OpenCode 1.19.6
-  |  /v1/responses + virtual key
-  v
+  |  /v1/responses         |  /v1/chat/completions or /v1/responses + BYOK key
+  v                        v
 LiteLLM gateway (127.0.0.1:4000)
   |-- config.yaml (read-only mount)
   |-- router_settings (retries, timeout, fallbacks)
@@ -125,9 +126,9 @@ Startup takes about 15 seconds. If health returns `000` immediately after restar
 | Copilot Claude | `claude-copilot-haiku-5.5`, `claude-copilot-opus-5.5`, `claude-copilot-sonnet-5.5` | `litellm_credential_name: github-copilot` |
 | Copilot GPT/Codex | `copilot-gpt-5.3-codex`, `copilot-gpt-6-luna`, `copilot-gpt-6.1-terra`, `copilot-gpt-6.2-astra`, `copilot-gpt-6.2-sol` | `litellm_credential_name: github-copilot` |
 | Copilot other | `copilot-kimi-k3`, `copilot-mai-code-2`, `copilot-mai-code-2-flash` | `litellm_credential_name: github-copilot` |
-| OpenCode Go | `go-beam-free`, `go-deepseek-v4-pro`, `go-deepseek-v4.1-flash`, `go-hungerg-free`, `go-hy4`, `go-hy4-flash-free`, `go-iceman-contributor-free`, `go-jev-1.14`, `go-kimi-k3.1-pro`, `go-longcat-2.5`, `go-mimo-v2.6-flash`, `go-muse-spark-1.3-contributor`, `go-qwen4-max` | `api_key: os.environ/OPENCODE_API_KEY` |
+| OpenCode Go | `go-beam-contributor`, `go-deepseek-v4-pro`, `go-deepseek-v4.1-flash`, `go-glm-5.3-flash`, `go-hy4`, `go-hy4-flash`, `go-iceman-contributor-free`, `go-kimi-k3.1-pro`, `go-longcat-2.5`, `go-mimo-v2.6-flash`, `go-muse-ember-1.1-free`, `go-muse-spark-1.3-contributor`, `go-qwen4-max`, `go-step-5`, `go-subq-savant-1.4-free` | `api_key: os.environ/OPENCODE_API_KEY` |
 
-Total: 28 active models (15 original + 13 OpenCode Go).
+Total: 30 active models (15 original + 15 OpenCode Go).
 
 ### Hidden models
 
@@ -136,7 +137,14 @@ Total: 28 active models (15 original + 13 OpenCode Go).
 | `claude-copilot-fable-5.2` | Dead upstream model. Kept in config for traceability. |
 | `copilot-grok-4.7` | Dead upstream model. Kept in config for traceability. |
 
-Both have `model_info.discoverable: false`. They are not returned by `/v1/models` and are rejected by the virtual key with HTTP `403`.
+Both have `model_info.discoverable: false`. Visibility depends on the virtual key's `models` scope:
+
+| Key scope | `/v1/models` | Call to hidden model |
+| --- | --- | --- |
+| Explicit 30-ID allowlist (Step 3) | 30 IDs; hidden models absent | `403` |
+| `all-proxy-models` (currently installed key) | 30 IDs; hidden models listed | `400` from dead upstream, not blocked by key |
+
+`discoverable: false` does not hide a model from a key scoped to `all-proxy-models`. The 30-ID/`403` expectations below apply only after recreating the key with the explicit allowlist.
 
 ## Routing and reliability
 
@@ -181,7 +189,7 @@ Known tradeoff: fallback from one Responses API provider to another can drop enc
 - Alias: `Opencode`.
 - Stored in OpenCode at `~/.local/share/opencode/auth.json` under the `litellm` provider.
 - Length: 25 characters. Master key length: 51 characters. Do not confuse them.
-- Current limits: `models` = 28 active IDs, no RPM/TPM cap, no expiry, no budget cap.
+- Current limits: `models` = 30 active IDs, no RPM/TPM cap, no expiry, no budget cap.
 - Current LiteLLM user: `default_user_id`.
 
 Inspect it safely with the master key:
@@ -199,13 +207,13 @@ Set `VKEY` from the OpenCode auth store without printing it:
 export VKEY=$(python3 -c "import json; print(json.load(open('/home/overlag/.local/share/opencode/auth.json'))['litellm']['key'])")
 ```
 
-Update the allowlist or limits with `/key/update`. Use the 28 active model IDs from the catalog. Keep the same `user_id` so Copilot per-user connections still apply:
+Update the allowlist or limits with `/key/update`. Use the 30 active model IDs from the catalog. Keep the same `user_id` so Copilot per-user connections still apply:
 
 ```bash
 rtk curl -s -X POST \
   -H "Authorization: Bearer $LITELLM_MASTER_KEY" \
   -H 'Content-Type: application/json' \
-  -d '{"key":"'"$VKEY"'","models":["grok-4.20","grok-4.20-non-reasoning","grok-4.3","grok-4.7","claude-copilot-haiku-5.5","claude-copilot-opus-5.5","claude-copilot-sonnet-5.5","copilot-gpt-5.3-codex","copilot-gpt-6-luna","copilot-gpt-6.1-terra","copilot-gpt-6.2-astra","copilot-gpt-6.2-sol","copilot-kimi-k3","copilot-mai-code-2","copilot-mai-code-2-flash","go-beam-free","go-deepseek-v4-pro","go-deepseek-v4.1-flash","go-hungerg-free","go-hy4","go-hy4-flash-free","go-kimi-k3.1-pro","go-iceman-contributor-free","go-jev-1.14","go-longcat-2.5","go-mimo-v2.6-flash","go-muse-spark-1.3-contributor","go-qwen4-max"],"rpm_limit":null,"tpm_limit":null}' \
+  -d '{"key":"'"$VKEY"'","models":["grok-4.20","grok-4.20-non-reasoning","grok-4.3","grok-4.7","claude-copilot-haiku-5.5","claude-copilot-opus-5.5","claude-copilot-sonnet-5.5","copilot-gpt-5.3-codex","copilot-gpt-6-luna","copilot-gpt-6.1-terra","copilot-gpt-6.2-astra","copilot-gpt-6.2-sol","copilot-kimi-k3","copilot-mai-code-2","copilot-mai-code-2-flash","go-beam-contributor","go-deepseek-v4-pro","go-deepseek-v4.1-flash","go-glm-5.3-flash","go-hy4","go-hy4-flash","go-iceman-contributor-free","go-kimi-k3.1-pro","go-longcat-2.5","go-mimo-v2.6-flash","go-muse-ember-1.1-free","go-muse-spark-1.3-contributor","go-qwen4-max","go-step-5","go-subq-savant-1.4-free"],"rpm_limit":null,"tpm_limit":null}' 
   http://127.0.0.1:4000/key/update
 ```
 
@@ -367,19 +375,21 @@ Working shape:
         "copilot-gpt-6.2-sol": {"name": "copilot-gpt-6.2-sol", "attachment": true, "modalities": {"input": ["text", "image"], "output": ["text"]}, "reasoning": true, "temperature": false, "limit": {"context": 922000, "output": 128000}},
         "copilot-mai-code-2": {"name": "copilot-mai-code-2", "attachment": true, "modalities": {"input": ["text", "image"], "output": ["text"]}, "reasoning": true, "temperature": false, "limit": {"context": 128000, "output": 128000}},
         "copilot-mai-code-2-flash": {"name": "copilot-mai-code-2-flash", "attachment": true, "modalities": {"input": ["text", "image"], "output": ["text"]}, "reasoning": true, "temperature": false, "limit": {"context": 128000, "output": 128000}},
-        "go-beam-free": {"name": "go-beam-free", "attachment": true, "modalities": {"input": ["text"], "output": ["text"]}, "reasoning": true, "limit": {"context": 1048576, "output": 131072}},
+        "go-beam-contributor": {"name": "go-beam-contributor", "attachment": true, "modalities": {"input": ["text"], "output": ["text"]}, "reasoning": true, "limit": {"context": 1048576, "output": 131072}},
         "go-deepseek-v4-pro": {"name": "go-deepseek-v4-pro", "attachment": true, "modalities": {"input": ["text"], "output": ["text"]}, "reasoning": true, "limit": {"context": 1000000, "output": 384000}},
         "go-deepseek-v4.1-flash": {"name": "go-deepseek-v4.1-flash", "attachment": true, "modalities": {"input": ["text", "image"], "output": ["text"]}, "reasoning": true, "limit": {"context": 1000000, "output": 384000}},
         "go-glm-5.3-flash": {"name": "go-glm-5.3-flash", "attachment": true, "modalities": {"input": ["text", "image", "video"], "output": ["text"]}, "reasoning": true, "limit": {"context": 1000000, "output": 131072}},
-        "go-hungerg-free": {"name": "go-hungerg-free", "attachment": true, "modalities": {"input": ["text", "image", "video"], "output": ["text"]}, "reasoning": true, "limit": {"context": 1000000, "output": 65536}},
         "go-hy4": {"name": "go-hy4", "attachment": true, "modalities": {"input": ["text", "image"], "output": ["text"]}, "reasoning": true, "limit": {"context": 1048576, "output": 65536}},
-        "go-hy4-flash-free": {"name": "go-hy4-flash-free", "attachment": true, "modalities": {"input": ["text", "image"], "output": ["text"]}, "reasoning": true, "limit": {"context": 1048576, "output": 65536}},
+        "go-hy4-flash": {"name": "go-hy4-flash", "attachment": true, "modalities": {"input": ["text", "image"], "output": ["text"]}, "reasoning": true, "limit": {"context": 1048576, "output": 65536}},
         "go-kimi-k3.1-pro": {"name": "go-kimi-k3.1-pro", "attachment": true, "modalities": {"input": ["text", "image", "video"], "output": ["text"]}, "reasoning": true, "limit": {"context": 1048576, "output": 1048576}},
         "go-iceman-contributor-free": {"name": "go-iceman-contributor-free", "attachment": true, "modalities": {"input": ["text"], "output": ["text"]}, "reasoning": true, "limit": {"context": 262144, "output": 131072}},
         "go-longcat-2.5": {"name": "go-longcat-2.5", "attachment": true, "modalities": {"input": ["text", "image"], "output": ["text"]}, "reasoning": true, "limit": {"context": 1000000, "output": 262144}},
         "go-mimo-v2.6-flash": {"name": "go-mimo-v2.6-flash", "attachment": true, "modalities": {"input": ["text", "image", "video", "audio"], "output": ["text"]}, "reasoning": true, "limit": {"context": 1048576, "output": 131072}},
+        "go-muse-ember-1.1-free": {"name": "go-muse-ember-1.1-free", "attachment": true, "modalities": {"input": ["text", "image", "video", "pdf"], "output": ["text"]}, "reasoning": true, "limit": {"context": 1048576, "output": 270000}},
         "go-muse-spark-1.3-contributor": {"name": "go-muse-spark-1.3-contributor", "attachment": true, "modalities": {"input": ["text", "image", "video", "audio", "pdf"], "output": ["text"]}, "reasoning": true, "limit": {"context": 1048576, "output": 131072}},
-        "go-qwen4-max": {"name": "go-qwen4-max", "attachment": true, "modalities": {"input": ["text", "image", "video"], "output": ["text"]}, "reasoning": true, "limit": {"context": 1000000, "output": 262144}}
+        "go-qwen4-max": {"name": "go-qwen4-max", "attachment": true, "modalities": {"input": ["text", "image", "video"], "output": ["text"]}, "reasoning": true, "limit": {"context": 1000000, "output": 262144}},
+        "go-step-5": {"name": "go-step-5", "attachment": true, "modalities": {"input": ["text", "image", "video"], "output": ["text"]}, "reasoning": true, "limit": {"context": 1000000, "output": 65536}},
+        "go-subq-savant-1.4-free": {"name": "go-subq-savant-1.4-free", "attachment": true, "modalities": {"input": ["text", "image", "pdf"], "output": ["text"]}, "reasoning": true, "limit": {"context": 4194304, "output": 4194304}}
       }
     }
   }
@@ -423,6 +433,309 @@ Expected log line:
 llm.runtime=ai-sdk llm.provider=litellm llm.model=grok-4.20-non-reasoning
 ```
 
+## GitHub Copilot CLI setup
+
+Copilot CLI 1.0.117 can use this gateway as a bring-your-own-key (BYOK) provider. Config lives in `~/.copilot/providers.json`. BYOK inference does not need GitHub sign-in and does not consume Copilot quota.
+
+### Why two providers
+
+`wireApi` is a provider-level setting, not a model-level one. The gateway exposes two wire formats:
+
+| Wire format | Models | CLI provider |
+| --- | --- | --- |
+| `/v1/chat/completions` | 10 chat models | `copilot` |
+| `/v1/responses` | 7 GPT/MAI Copilot models + 13 OpenCode Go models | `Copilot` |
+
+Sending a Responses-only model to `/v1/chat/completions` fails with `litellm.BadRequestError: github_copilot_auth_type per_user_oauth requires litellm_credential_name`. The two provider names differ only by case; Copilot CLI accepts that and keeps both selection prefixes distinct.
+
+### Config
+
+Create `~/.copilot/providers.json` with mode `0600`. Replace `<LITELLM_KEY>` with a gateway key whose allowlist covers the models you want. Prefer a virtual key over the master key for daily use.
+
+```json
+{
+  "providers": [
+    {
+      "name": "copilot",
+      "type": "openai",
+      "baseUrl": "http://127.0.0.1:4000/v1",
+      "wireApi": "completions",
+      "apiKey": "<LITELLM_KEY>"
+    },
+    {
+      "name": "Copilot",
+      "type": "openai",
+      "baseUrl": "http://127.0.0.1:4000/v1",
+      "wireApi": "responses",
+      "apiKey": "<LITELLM_KEY>",
+      "headers": { "x-litellm-session-id": "ses_litellm_go" }
+    }
+  ],
+  "models": [
+    {
+      "id": "grok-4.20",
+      "provider": "copilot",
+      "maxPromptTokens": 1000000,
+      "maxOutputTokens": 1000000,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "grok-4.20-non-reasoning",
+      "provider": "copilot",
+      "maxPromptTokens": 1000000,
+      "maxOutputTokens": 1000000,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "grok-4.3",
+      "provider": "copilot",
+      "maxPromptTokens": 1000000,
+      "maxOutputTokens": 1000000,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "grok-4.7",
+      "provider": "copilot",
+      "maxPromptTokens": 500000,
+      "maxOutputTokens": 500000,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "claude-copilot-fable-5.2",
+      "provider": "copilot",
+      "modelId": "claude-fable-5.2",
+      "maxPromptTokens": 200000,
+      "maxOutputTokens": 64000,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "claude-copilot-haiku-5.5",
+      "provider": "copilot",
+      "modelId": "claude-haiku-5.5",
+      "maxPromptTokens": 128000,
+      "maxOutputTokens": 16000,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "claude-copilot-opus-5.5",
+      "provider": "copilot",
+      "modelId": "claude-opus-5.5",
+      "maxPromptTokens": 200000,
+      "maxOutputTokens": 128000,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "claude-copilot-sonnet-5.5",
+      "provider": "copilot",
+      "modelId": "claude-sonnet-5.5",
+      "maxPromptTokens": 200000,
+      "maxOutputTokens": 128000,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "copilot-grok-4.7",
+      "provider": "copilot",
+      "maxPromptTokens": 500000,
+      "maxOutputTokens": 500000,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "copilot-kimi-k3",
+      "provider": "copilot",
+      "maxPromptTokens": 917504,
+      "maxOutputTokens": 131072,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "copilot-gpt-5.3-codex",
+      "provider": "Copilot",
+      "maxPromptTokens": 128000,
+      "maxOutputTokens": 128000,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "copilot-gpt-6-luna",
+      "provider": "Copilot",
+      "maxPromptTokens": 922000,
+      "maxOutputTokens": 128000,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "copilot-gpt-6.1-terra",
+      "provider": "Copilot",
+      "maxPromptTokens": 922000,
+      "maxOutputTokens": 128000,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "copilot-gpt-6.2-astra",
+      "provider": "Copilot",
+      "maxPromptTokens": 922000,
+      "maxOutputTokens": 128000,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "copilot-gpt-6.2-sol",
+      "provider": "Copilot",
+      "maxPromptTokens": 922000,
+      "maxOutputTokens": 128000,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "copilot-mai-code-2",
+      "provider": "Copilot",
+      "maxPromptTokens": 128000,
+      "maxOutputTokens": 128000,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "copilot-mai-code-2-flash",
+      "provider": "Copilot",
+      "maxPromptTokens": 128000,
+      "maxOutputTokens": 128000,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "go-beam-contributor",
+      "provider": "Copilot",
+      "maxPromptTokens": 1048576,
+      "maxOutputTokens": 131072,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "go-deepseek-v4-pro",
+      "provider": "Copilot",
+      "maxPromptTokens": 1000000,
+      "maxOutputTokens": 384000,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "go-deepseek-v4.1-flash",
+      "provider": "Copilot",
+      "maxPromptTokens": 1000000,
+      "maxOutputTokens": 384000,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "go-glm-5.3-flash",
+      "provider": "Copilot",
+      "maxPromptTokens": 1000000,
+      "maxOutputTokens": 131072,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "go-hy4",
+      "provider": "Copilot",
+      "maxPromptTokens": 1048576,
+      "maxOutputTokens": 65536,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "go-hy4-flash",
+      "provider": "Copilot",
+      "maxPromptTokens": 1048576,
+      "maxOutputTokens": 65536,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "go-kimi-k3.1-pro",
+      "provider": "Copilot",
+      "maxPromptTokens": 1048576,
+      "maxOutputTokens": 1048576,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "go-iceman-contributor-free",
+      "provider": "Copilot",
+      "maxPromptTokens": 262144,
+      "maxOutputTokens": 131072,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "go-longcat-2.5",
+      "provider": "Copilot",
+      "maxPromptTokens": 1000000,
+      "maxOutputTokens": 262144,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "go-mimo-v2.6-flash",
+      "provider": "Copilot",
+      "maxPromptTokens": 1048576,
+      "maxOutputTokens": 131072,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "go-muse-spark-1.3-contributor",
+      "provider": "Copilot",
+      "maxPromptTokens": 1048576,
+      "maxOutputTokens": 131072,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "go-qwen4-max",
+      "provider": "Copilot",
+      "maxPromptTokens": 1000000,
+      "maxOutputTokens": 262144,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "go-muse-ember-1.1-free",
+      "provider": "Copilot",
+      "maxPromptTokens": 1048576,
+      "maxOutputTokens": 270000,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "go-step-5",
+      "provider": "Copilot",
+      "maxPromptTokens": 1000000,
+      "maxOutputTokens": 65536,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    },
+    {
+      "id": "go-subq-savant-1.4-free",
+      "provider": "Copilot",
+      "maxPromptTokens": 4194304,
+      "maxOutputTokens": 4194304,
+      "capabilities": { "supports": { "toolCalls": true, "streaming": true } }
+    }
+  ]
+}
+```
+
+Token limits come from `/v1/models`. Claude entries set `modelId` to canonical IDs (`claude-fable-5.2`, `claude-haiku-5.5`, `claude-opus-5.5`, `claude-sonnet-5.5`) so CLI token counting uses model-specific multipliers instead of the 1.0 fallback.
+
+After editing the file, restart Copilot CLI. Select a model with `/model` or pass it directly:
+
+```bash
+copilot --model copilot/grok-4.3
+copilot --model Copilot/copilot-gpt-6-luna
+```
+
+Smoke test both wire formats:
+
+```bash
+copilot -p "Reply with OK only" --model copilot/claude-copilot-haiku-5.5
+copilot -p "Reply with OK only" --model Copilot/copilot-gpt-6-luna
+copilot -p "Reply with OK only" --model Copilot/go-glm-5.3-flash
+```
+
+Expected: `OK` with no configuration error. Go models need the `x-litellm-session-id` header on the `Copilot` provider; without it the gateway returns `400 Request is missing x-opencode-session`.
+
+### Key rotation and visibility
+
+`apiKey` is stored as plain text. Keep the file at `0600`, never commit it, and never paste its value into chat or docs. Replace the key in **both** provider entries when rotating. To avoid storing the secret, use `apiKeyCommand` instead, for example `cat ~/.config/litellm/key`.
+
+A master key sees all 32 deployments, including the two hidden ones. A virtual key with the explicit 30-ID allowlist sees 30; the installed `all-proxy-models` key sees all 32. Adding hidden IDs to `providers.json` does not override the gateway key's allowlist.
+
+### Limitations
+
+- BYOK models bypass GitHub auth and Copilot quota. Cloud agent, code review, remote sessions, and cloud sandboxes still use GitHub-hosted models.
+- `claude-copilot-fable-5.2` and `copilot-grok-4.7` are dead upstream; keep them only for traceability.
+- Grok models can return `402 personal-team-blocked:spending-limit` when xAI credits are exhausted. That is upstream, not a config error.
+- Models must support tool calling and streaming; Copilot CLI errors otherwise.
+
 ## Usage examples
 
 Responses API with the virtual key:
@@ -448,7 +761,7 @@ rtk curl -s -o /dev/null -w '%{http_code}\n' -X POST \
   -d '{"model":"claude-copilot-fable-5.2","input":"hi"}'
 ```
 
-Expected: `403`.
+Expected: `403` with the explicit 30-ID allowlist. With the installed `all-proxy-models` key the call passes the key check and returns `400` from the dead upstream Copilot deployment.
 
 List models visible to the virtual key:
 
@@ -456,7 +769,7 @@ List models visible to the virtual key:
 rtk curl -s -H "Authorization: Bearer $VKEY" http://127.0.0.1:4000/v1/models
 ```
 
-Expected: 28 model IDs. Neither hidden model appears.
+Expected: 30 model IDs with the explicit 30-ID allowlist; neither hidden model appears. With the installed `all-proxy-models` key expect 32 IDs, including both hidden models.
 
 ## Spend tracking
 
@@ -488,6 +801,10 @@ Per-key spend is also available through `/key/info`.
 | Duplicate skill warnings | Same skill installed in multiple dirs | Harmless. Ignore. |
 | `Request is missing x-opencode-session` | No stable session ID reached the Go upstream | Keep `x-litellm-session-id: ses_litellm_go` in `~/.config/opencode/opencode.json`. Do not set `session_id` in `config.yaml`; Anthropic and Google routes reject it. |
 | `Invalid credential` from OpenCode Go | `OPENCODE_API_KEY` is still the `sk-test` placeholder or is expired | Replace it in `.env` with the real `oc_sk_...` key, then `docker compose up -d --force-recreate litellm`. |
+| Copilot CLI ignores `providers.json` edits | CLI caches config at startup | Restart Copilot CLI; validate JSON. |
+| `No token count multiplier is known for Anthropic model` | Missing canonical `modelId` | Set `modelId` to the `claude-*` canonical ID. |
+| Copilot CLI returns `402 personal-team-blocked:spending-limit` | xAI credits exhausted | Recharge or upgrade Grok. Not a gateway config issue. |
+| Copilot CLI hidden model fails | Dead upstream deployment | Remove `claude-copilot-fable-5.2` / `copilot-grok-4.7` from the CLI config. |
 
 ## Known limitations
 
@@ -507,6 +824,8 @@ Per-key spend is also available through `/key/info`.
 - Dead or unavailable Go models were removed after upstream sweeps returned `400`/`403`/`410` or the subscription disabled them. `config.yaml` now lists only the 13 models currently active upstream.
 - OpenCode `modalities` are coarse enums, not MIME types. Upstream MIME types are mapped to `text`, `image`, `video`, `audio`, and `pdf`. Output is declared as `text` for every configured `go-*` entry; upstream `decision` and `embedding` outputs have no OpenCode equivalent and are not configured.
 - Declaring `video` or `audio` in `opencode.json` does not make OpenCode 1.19.6 send those attachments natively. `opencode run -f` still routes them through tools. Direct `/v1/responses` calls can send video as a flat `input_file` part with `file_data`, `filename`, and `format`.
+- Copilot CLI needs two providers because `wireApi` is provider-level, not model-level.
+- Copilot CLI cloud features still use GitHub-hosted models; BYOK only covers local agent turns.
 
 ## Security notes
 
@@ -530,3 +849,5 @@ Per-key spend is also available through `/key/info`.
 - OpenCode V1 migration notes: https://opencode.ai/docs/migrate-v1/
 - LiteLLM OpenCode Go provider: https://docs.litellm.ai/docs/providers/opencode_go
 - OpenCode Console Go: https://opencode.ai/docs/console/go/
+- GitHub Copilot CLI BYOK: https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/use-byok-models
+- GitHub Copilot CLI config directory: https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-config-dir-reference
